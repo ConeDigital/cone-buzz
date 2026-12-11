@@ -3607,7 +3607,7 @@ pub async fn run_prompt_task(
         }
         Err(e) => {
             tracing::error!(target: "pool::prompt", "session_prompt error: {e}");
-            if prompt_error_invalidates_session(&e) {
+            if prompt_error_invalidates_session(&e, &session_id) {
                 agent.state.invalidate(&source);
             }
             let usage = agent.acp.take_turn_usage();
@@ -4591,25 +4591,33 @@ where
     .await
 }
 
-/// JSON-RPC code an ACP agent returns for a session id it does not hold
-/// (`-32002 Resource not found`): the session is gone, for instance after
-/// its agent child process died.
+/// JSON-RPC `Resource not found`. Session-scoped, with `data.sessionId`, it
+/// is ACP's `RequestError.sessionNotFound`: the agent does not hold that
+/// session (for instance after its child process died). Other agents use the
+/// same code for other things: buzz-agent for a model the provider does not
+/// have (`LlmModelNotFound`), while it keeps the session.
 const ACP_RESOURCE_NOT_FOUND: i64 = -32002;
 
-/// Whether a failed `session/prompt` must drop the channel's cached session
-/// so the requeued batch opens a new one.
+/// Whether a failed `session/prompt` to `session_id` must drop the channel's
+/// cached session so the requeued batch opens a new one.
 ///
 /// An `AgentError` usually means the agent caught a problem before mutating
-/// session state (a bad LLM response, an API error): the session is healthy
-/// and keeps its context. The exception is `-32002`: the agent no longer has
-/// the session, so re-prompting it can only fail again until the batch is
-/// dead-lettered and the channel goes silent. The child's death itself is
-/// reported as `-32603`, which the Claude adapter also uses for API errors,
-/// so it is not keyed on: the next attempt gets `-32002` and heals there.
-/// Every other error may have corrupted state.
-fn prompt_error_invalidates_session(e: &AcpError) -> bool {
+/// session state (a bad LLM response, an API error, a missing model): the
+/// session is healthy and keeps its context. The exception is `-32002` whose
+/// `data.sessionId` names the session just prompted: the agent no longer has
+/// it, so re-prompting can only fail again until the batch is dead-lettered
+/// and the channel goes silent. The child's death itself is reported as
+/// `-32603`, which the Claude adapter also uses for API errors, so it is not
+/// keyed on: the next attempt gets the session-scoped `-32002` and heals
+/// there. Every other error may have corrupted state.
+fn prompt_error_invalidates_session(e: &AcpError, session_id: &str) -> bool {
     match e {
-        AcpError::AgentError { code, .. } => *code == ACP_RESOURCE_NOT_FOUND,
+        AcpError::AgentError {
+            code: ACP_RESOURCE_NOT_FOUND,
+            data: Some(data),
+            ..
+        } => data.get("sessionId").and_then(|v| v.as_str()) == Some(session_id),
+        AcpError::AgentError { .. } => false,
         _ => true,
     }
 }
@@ -7217,17 +7225,63 @@ pub(crate) mod tests {
         }
     }
 
+    fn agent_error(code: i64, message: &str, data: Option<serde_json::Value>) -> AcpError {
+        AcpError::AgentError {
+            code,
+            message: message.into(),
+            data,
+        }
+    }
+
     #[test]
-    fn prompt_error_resource_not_found_invalidates_the_session() {
-        // The agent no longer holds the session (its child process died):
-        // re-prompting the same id can only fail until dead-letter.
-        let e = AcpError::AgentError {
-            code: -32002,
-            message: "Resource not found".into(),
-        };
+    fn prompt_error_session_not_found_for_this_session_invalidates_it() {
+        // ACP's RequestError.sessionNotFound, as claude-agent-acp 0.113.0's
+        // prompt sends it for a session it no longer holds.
+        let e = agent_error(
+            -32002,
+            "Resource not found",
+            Some(serde_json::json!({"sessionId": "live-session"})),
+        );
         assert!(
-            prompt_error_invalidates_session(&e),
-            "-32002 must drop the cached session so the retry opens a new one"
+            prompt_error_invalidates_session(&e, "live-session"),
+            "-32002 naming the prompted session must drop it so the retry opens a new one"
+        );
+    }
+
+    #[test]
+    fn prompt_error_session_not_found_for_another_session_keeps_this_one() {
+        let e = agent_error(
+            -32002,
+            "Resource not found",
+            Some(serde_json::json!({"sessionId": "other-session"})),
+        );
+        assert!(
+            !prompt_error_invalidates_session(&e, "live-session"),
+            "-32002 naming another session must not drop the prompted one"
+        );
+    }
+
+    #[test]
+    fn prompt_error_model_not_found_keeps_the_session() {
+        // buzz-agent's LlmModelNotFound: -32002 without data.sessionId, and
+        // the agent keeps the session and its history.
+        let e = agent_error(
+            -32002,
+            "llm model not found: (gpt-6-astra) 404 Not Found",
+            None,
+        );
+        assert!(
+            !prompt_error_invalidates_session(&e, "live-session"),
+            "a missing model must not drop the session"
+        );
+        let e = agent_error(
+            -32002,
+            "Resource not found: model",
+            Some(serde_json::json!({"uri": "model"})),
+        );
+        assert!(
+            !prompt_error_invalidates_session(&e, "live-session"),
+            "-32002 about another resource must not drop the session"
         );
     }
 
@@ -7236,25 +7290,14 @@ pub(crate) mod tests {
         // The Claude adapter reports API errors (rate limit, billing,
         // overload) as -32603 too: those sessions are healthy and keep
         // their context. A dead child is healed by the -32002 that follows.
-        let e = AcpError::AgentError {
-            code: -32603,
-            message: "Internal error: The Claude Agent process exited unexpectedly.".into(),
-        };
-        assert!(
-            !prompt_error_invalidates_session(&e),
-            "-32603 must not drop the session"
+        let e = agent_error(
+            -32603,
+            "Internal error: The Claude Agent process exited unexpectedly.",
+            None,
         );
-    }
-
-    #[test]
-    fn prompt_error_other_agent_error_keeps_the_session() {
-        let e = AcpError::AgentError {
-            code: -32000,
-            message: "bad LLM response".into(),
-        };
         assert!(
-            !prompt_error_invalidates_session(&e),
-            "an ordinary agent error must not drop the session"
+            !prompt_error_invalidates_session(&e, "live-session"),
+            "-32603 must not drop the session"
         );
     }
 
@@ -7262,8 +7305,99 @@ pub(crate) mod tests {
     fn prompt_error_that_is_not_an_agent_error_invalidates_the_session() {
         let e = AcpError::Protocol("broken frame".into());
         assert!(
-            prompt_error_invalidates_session(&e),
+            prompt_error_invalidates_session(&e, "live-session"),
             "a protocol error may have corrupted state: the session must go"
+        );
+    }
+
+    /// One channel prompt against a scripted agent that answers the prompt
+    /// with `error_json`; returns whether the channel's session survived.
+    async fn channel_session_survives_prompt_error(error_json: &str) -> bool {
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' '{{"jsonrpc":"2.0","id":0,"error":{error_json}}}'
+done"#
+        );
+        let acp = AcpClient::spawn("bash", &["-c".to_string(), script], &[], false)
+            .await
+            .expect("spawn scripted ACP agent");
+        let channel_id = Uuid::new_v4();
+        let mut agent = OwnedAgent {
+            index: 0,
+            acp,
+            state: SessionState::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            desired_model_request_id: None,
+            desired_model_pending_ack: false,
+            startup_effort: None,
+            agent_name: "legacy-test-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        };
+        agent
+            .state
+            .sessions
+            .insert(conv(channel_id), "live-session".into());
+        let ctx = Arc::new(make_prompt_context_no_owner());
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let batch = FlushBatch {
+            channel_id,
+            scope: SessionScope::Conversation { channel_id },
+            events: vec![crate::queue::BatchEvent {
+                edit: None,
+                event,
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        run_prompt_task(
+            agent,
+            Some(batch),
+            None,
+            Arc::clone(&ctx),
+            result_tx,
+            None,
+            "turn-1".into(),
+            Default::default(),
+        )
+        .await;
+        let mut result = result_rx.recv().await.expect("prompt result");
+        assert!(
+            matches!(result.outcome, PromptOutcome::Error(_)),
+            "the scripted agent fails the prompt"
+        );
+        let survived =
+            result.agent.state.sessions.get(&conv(channel_id)) == Some(&"live-session".to_string());
+        result.agent.acp.shutdown().await;
+        survived
+    }
+
+    #[tokio::test]
+    async fn run_prompt_task_replaces_a_session_the_agent_no_longer_holds() {
+        assert!(
+            !channel_session_survives_prompt_error(
+                r#"{"code":-32002,"message":"Resource not found","data":{"sessionId":"live-session"}}"#
+            )
+            .await,
+            "a prompt answered with sessionNotFound for the channel's session must drop it"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_prompt_task_keeps_the_session_on_a_missing_model() {
+        assert!(
+            channel_session_survives_prompt_error(
+                r#"{"code":-32002,"message":"llm model not found: (gpt-6-astra) 404 Not Found"}"#
+            )
+            .await,
+            "a prompt answered with a missing model must keep the channel's session"
         );
     }
 

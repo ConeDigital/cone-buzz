@@ -114,7 +114,14 @@ pub enum AcpError {
     Protocol(String),
 
     #[error("Agent reported error (code {code}): {message}")]
-    AgentError { code: i64, message: String },
+    AgentError {
+        code: i64,
+        message: String,
+        /// The JSON-RPC error's `data`, when it sent one: for `-32002` from
+        /// a session-scoped request, `{"sessionId": ...}` names the session
+        /// the agent does not hold (ACP `RequestError.sessionNotFound`).
+        data: Option<serde_json::Value>,
+    },
 }
 
 /// Build an [`AcpError::AgentError`] from a JSON-RPC error object,
@@ -127,7 +134,12 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
         Some(m) => m.to_string(),
         None => error.to_string(),
     };
-    AcpError::AgentError { code, message }
+    let data = error.get("data").cloned();
+    AcpError::AgentError {
+        code,
+        message,
+        data,
+    }
 }
 
 fn build_initialize_params() -> serde_json::Value {
@@ -5013,7 +5025,7 @@ sleep 1"#,
         // not be silently truncated to "unknown error" — the full JSON is preserved.
         let error = serde_json::json!({"code": -32000, "data": "quota exceeded"});
         match super::agent_error_from_json(&error) {
-            AcpError::AgentError { code, message } => {
+            AcpError::AgentError { code, message, .. } => {
                 assert_eq!(code, -32000);
                 assert!(
                     message.contains("quota exceeded"),
@@ -5028,7 +5040,7 @@ sleep 1"#,
     fn agent_error_from_json_uses_message_field_when_present() {
         let error = serde_json::json!({"code": -32001, "message": "auth denied"});
         match super::agent_error_from_json(&error) {
-            AcpError::AgentError { code, message } => {
+            AcpError::AgentError { code, message, .. } => {
                 assert_eq!(code, -32001);
                 assert_eq!(message, "auth denied");
             }
