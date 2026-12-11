@@ -5355,7 +5355,7 @@ fn handle_prompt_result(
                 }
             } else if matches!(
                 &result.outcome,
-                PromptOutcome::Error(acp::AcpError::AgentError { code: -32002, message })
+                PromptOutcome::Error(acp::AcpError::AgentError { code: -32002, message, .. })
                     if message.contains("model not found")
             ) {
                 // Retrying the same missing model cannot repair its configuration.
@@ -12882,6 +12882,7 @@ mod error_outcome_emission_tests {
             code: -32000,
             message: "API Error: OAuth access token has expired. Re-authenticate to continue."
                 .to_string(),
+            data: None,
         };
         assert!(
             is_auth_error(&e),
@@ -12894,6 +12895,7 @@ mod error_outcome_emission_tests {
         let e = acp::AcpError::AgentError {
             code: -32000,
             message: "Internal error: API Error: 401 OAuth access token has expired.".to_string(),
+            data: None,
         };
         assert!(
             is_auth_error(&e),
@@ -12906,6 +12908,7 @@ mod error_outcome_emission_tests {
         let e = acp::AcpError::AgentError {
             code: -32601,
             message: "Usage credits required for 1M context — turn on usage credits".to_string(),
+            data: None,
         };
         assert!(
             !is_auth_error(&e),
@@ -12956,6 +12959,7 @@ mod error_outcome_emission_tests {
             code: -32000,
             message: "API Error: 401 OAuth access token has expired. Re-authenticate to continue."
                 .to_string(),
+            data: None,
         };
 
         let agent = dummy_agent(0).await;
@@ -13063,6 +13067,7 @@ mod error_outcome_emission_tests {
         let model_error = AcpError::AgentError {
             code: -32002,
             message: raw_error.to_string(),
+            data: None,
         };
         let expected_error = model_error.to_string();
         let observer = ObserverHandle::in_process();
@@ -13307,6 +13312,7 @@ mod error_outcome_emission_tests {
         assert_application_error_is_requeued(acp::AcpError::AgentError {
             code: -32000,
             message: "Usage credits required for 1M context".to_string(),
+            data: None,
         })
         .await;
     }
@@ -13316,6 +13322,7 @@ mod error_outcome_emission_tests {
         assert_application_error_is_requeued(acp::AcpError::AgentError {
             code: -32002,
             message: "Resource not found: session no longer exists".to_string(),
+            data: None,
         })
         .await;
     }
