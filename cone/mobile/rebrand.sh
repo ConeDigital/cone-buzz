@@ -59,19 +59,27 @@ all_paths() {
 
 # Restore checks out every path apply wrote from HEAD, so apply refuses to start
 # on uncommitted work it would erase (review of ConeDigital/cone-buzz#8).
+mobile_changes() {
+  git status --porcelain --untracked-files=all -- mobile
+}
+
 refuse_dirty() {
   local dirty
-  dirty="$(git status --porcelain --untracked-files=all -- mobile | sed '/^$/d' || true)"
+  dirty="$(mobile_changes)" || die "cannot read mobile status"
   [[ -z "$dirty" ]] || die "the tree is not clean under mobile/; commit, stash or restore first:"$'\n'"$dirty"
 }
 
 # The iOS identity goes through upstream's supported, gitignored override.
 # A developer's own AppOverrides.xcconfig is never overwritten or removed.
-write_xcconfig() {
+verify_xcconfig() {
+  [[ ! -L "$XCCONFIG" ]] || die "$XCCONFIG is a symlink; leaving it untouched"
   if [[ -e "$XCCONFIG" ]] && ! cmp -s "$XCCONFIG" "$TEMPLATE"; then
     die "$XCCONFIG exists and is not Cone's ($TEMPLATE); move it away first — apply never overwrites it"
   fi
   git check-ignore -q "$XCCONFIG" || die "$XCCONFIG is not gitignored upstream any more; the identity would show as a change"
+}
+
+write_xcconfig() {
   cp "$TEMPLATE" "$XCCONFIG"
   echo "rebrand apply: $XCCONFIG written from $TEMPLATE"
 }
@@ -87,6 +95,11 @@ remove_xcconfig() {
 cmd_apply() {
   refuse_dirty
   verify_replacements
+  verify_xcconfig
+  # Hash checks may take time. Recheck for local edits before writing.
+  refuse_dirty
+  # Only an accepted apply may restore tracked files on failure.
+  trap 'cmd_restore >/dev/null' EXIT
   write_xcconfig
   apply_replacements
   node "$TRANSFORM" apply
@@ -119,15 +132,13 @@ cmd_finish() {
     git checkout --quiet -- "$PODLOCK"
     echo "rebrand finish: $PODLOCK put back (pod install stamped $(grep -E '^\+COCOAPODS' <<<"$changed" | cut -d' ' -f2), upstream has $(grep -E '^-COCOAPODS' <<<"$changed" | cut -d' ' -f2))"
   fi
-  left="$(git status --porcelain --untracked-files=all -- mobile | sed '/^$/d' || true)"
+  left="$(mobile_changes)" || die "cannot read mobile status"
   [[ -z "$left" ]] || die "mobile/ is not clean after the build:"$'\n'"$left"
   [[ ! -e "$XCCONFIG" ]] || die "$XCCONFIG is still there after the build"
   echo "rebrand finish: mobile/ is clean"
 }
 
 cmd_measure() {
-  refuse_dirty
-  trap 'cmd_restore >/dev/null' EXIT
   cmd_apply >/dev/null
   node "$TRANSFORM" measure
 }
@@ -141,9 +152,8 @@ cmd_count() {
 }
 
 cmd_check() {
-  refuse_dirty
-  trap 'cmd_restore' EXIT
   cmd_apply
+  trap 'cmd_restore' EXIT
   node "$TRANSFORM" scan
   node "$TRANSFORM" measure
   node "$TRANSFORM" assert
@@ -151,7 +161,7 @@ cmd_check() {
 }
 
 case "${1:-}" in
-  apply) cmd_apply ;;
+  apply) cmd_apply; trap - EXIT ;;
   restore) cmd_restore ;;
   scan) node "$TRANSFORM" scan ;;
   assert) node "$TRANSFORM" assert ;;

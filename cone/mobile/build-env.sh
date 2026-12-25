@@ -3,7 +3,7 @@
 # (cone-buzz-infra Slice 43 decision 4): exactly the names allowed below, each once, an
 # https URL each. Anything else in build.env is refused, naming the line.
 #
-#   defines=(); while IFS= read -r d; do defines+=("$d"); done < <(cone/mobile/build-env.sh)
+#   define="$(cone/mobile/build-env.sh)" || exit 1
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 

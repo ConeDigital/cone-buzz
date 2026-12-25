@@ -1,0 +1,83 @@
+name: Mobile overlay
+
+on:
+  pull_request:
+    branches: [cone-mobile]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cone-mobile-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mobile-overlay:
+    # Hosted macOS provides plutil for the plist assertions. No signing,
+    # simulator, publisher, environment, package cache or deployment role.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the upstream mobile tag
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/block/buzz.git \
+            '+refs/tags/mobile-v1.3.0-rc.1:refs/tags/mobile-v1.3.0-rc.1'
+
+      # Check the immutable upstream commit and the full merge tree before
+      # running the overlay. Update both pins explicitly on an upstream bump.
+      - name: Verify the upstream pin and overlay paths
+        run: |
+          set -euo pipefail
+          expected=75d78eab68416d9144e1075f84c061d4f406cde8
+          if ! git cat-file blob HEAD:cone/mobile/UPSTREAM | cmp -s - <(printf '%s\n' mobile-v1.3.0-rc.1) ||
+             [[ "$(git rev-parse --verify 'refs/tags/mobile-v1.3.0-rc.1^{commit}')" != "$expected" ]]; then
+            echo 'Unexpected mobile upstream tag or commit' >&2
+            exit 1
+          fi
+          git diff --exit-code --no-renames --name-only "$expected" HEAD -- . \
+            ':(exclude)cone/mobile/**' ':(exclude).github/workflows/cone-mobile.yml'
+          # An excluded pathspec can match a directory. Require the exact workflow file.
+          [[ "$(git ls-tree HEAD:.github/workflows -- cone-mobile.yml)" == "100644 blob "* ]] || exit 1
+          # Reject symlinks and submodules in the overlay.
+          git ls-tree -r HEAD -- cone/mobile | awk '
+            $1 != "100644" && $1 != "100755" { print "Expected regular overlay files"; exit 1 }'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.17.0
+          package-manager-cache: false
+
+      - name: Check identity, rebranding and restoration
+        run: |
+          set -euo pipefail
+          bash cone/mobile/shallow-check.sh
+          bash cone/mobile/build-env.sh > /dev/null
+          bash cone/mobile/rebrand.sh check
+          bash cone/mobile/apply-test.sh | tee "$RUNNER_TEMP/overlay-tests.log"
+          # The suite has 62 cases on this pin. Permit additions, catch skipped groups.
+          awk '
+            /^ok   / { passed++ }
+            /^FAIL / { bad = 1 }
+            /^ok   mutant a sibling of the overlay / { sibling++ }
+            /^ok   mutant an upstream file moved into the overlay / { moved_in++ }
+            /^ok   mutant an overlay file moved to a sibling / { moved_out++ }
+            /^ok   mutant unreadable Git status / { status_guard++ }
+            /^apply-test:/ { summaries++ }
+            END {
+              if (bad || passed < 62 || sibling != 1 || moved_in != 1 || moved_out != 1 ||
+                  status_guard != 1 || summaries != 1 || $0 != "apply-test: " passed " passed, 0 failed") {
+                print "Incomplete mobile overlay test run" > "/dev/stderr"
+                exit 1
+              }
+            }' "$RUNNER_TEMP/overlay-tests.log"
+          # AppOverrides.xcconfig and other build residue can be gitignored.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git status --porcelain --ignored --untracked-files=all > "$RUNNER_TEMP/overlay-status"
+          if [[ -s "$RUNNER_TEMP/overlay-status" ]]; then
+            echo 'Overlay checks left changes in the checkout' >&2
+            exit 1
+          fi

@@ -42,10 +42,36 @@ cp -R cone "$BASE/cone"
 pass=0; fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 no() { echo "FAIL $1"; [[ -z "${2:-}" ]] || printf '%s\n' "$2" | tail -6 | sed 's/^/     /'; fail=$((fail + 1)); }
-copy() { local d; d="$(mktemp -d "$SCRATCH/case.XXXXXX")"; rmdir "$d"; git clone -q "$BASE" "$d"; echo "$d"; }
-commit() { "${GIT[@]}" add -A && "${GIT[@]}" commit -q -m "plant: $1"; }
+copy() {
+  local d
+  d="$(mktemp -d "$SCRATCH/case.XXXXXX")" || return 1
+  # Git accepts an empty destination. Stop before any test can use a failed clone.
+  git clone -q "$BASE" "$d" || { echo "apply-test: fixture clone failed" >&2; return 1; }
+  printf '%s\n' "$d"
+}
+# The first failing phase is more useful than a final count of failed assertions.
+prepare_case() {
+  local folder="$1" plant="$2" name="$3" rc
+  (
+    cd "$folder" || exit 1
+    "$plant" || { rc=$?; echo "fixture edit failed (exit $rc)" >&2; exit "$rc"; }
+    "${GIT[@]}" add -A || { rc=$?; echo "fixture stage failed (exit $rc)" >&2; exit "$rc"; }
+    if "${GIT[@]}" diff --cached --quiet --; then
+      echo "fixture edit made no changes" >&2
+      exit 1
+    else
+      rc=$?
+      [[ "$rc" == 1 ]] || { echo "fixture diff failed (exit $rc)" >&2; exit "$rc"; }
+    fi
+    "${GIT[@]}" commit -q -m "plant: $name" || {
+      rc=$?; echo "fixture commit failed (exit $rc)" >&2; exit "$rc"
+    }
+  )
+}
 restored() { # the copy is HEAD again and Cone's xcconfig is gone
-  [[ -z "$(git -C "$1" status --porcelain --untracked-files=all)" ]] && [[ ! -e "$1/$XC" ]]
+  local changes
+  changes="$(git -C "$1" status --porcelain --untracked-files=all)" || return 1
+  [[ -z "$changes" && ! -e "$1/$XC" && ! -L "$1/$XC" ]]
 }
 
 # ------------------------------------------------------------- selftest ----
@@ -78,7 +104,7 @@ rm -rf "$d"
 mutant() {
   local name="$1" killer="$2" want_path="$3" want_diag="$4" cmd="$5" plant="$6" d out status=0
   d="$(copy)"
-  if ! ( cd "$d" && "$plant" && commit "$name" ) >/dev/null 2>&1; then no "mutant $name: the plant changed nothing (fix the plant)"; rm -rf "$d"; return; fi
+  if ! out="$(prepare_case "$d" "$plant" "$name" 2>&1)"; then no "mutant $name: fixture setup" "$(tail -1 <<<"$out")"; rm -rf "$d"; return; fi
   out="$(cd "$d" && $cmd 2>&1)" || status=$?
   if [[ "$status" == 0 ]]; then no "mutant $name survived ($killer should kill it)" "$out"
   elif grep -qF "is not clean" <<<"$out"; then no "mutant $name: refused as dirty, not judged by $killer" "$out"
@@ -175,7 +201,13 @@ mutant "a keep row dropped (the User-Agent)" "the word-rule count" $L/shared/rel
 
 # the shallow check
 m32() { append $L/main.dart "// a committed upstream edit"; }
-mutant "a committed edit to an upstream file" "the shallow check" $L/main.dart "outside cone/" cone/mobile/shallow-check.sh m32
+mutant "a committed edit to an upstream file" "the shallow check" $L/main.dart "outside cone/mobile/" cone/mobile/shallow-check.sh m32
+m32_sibling() { append cone/mobile-other.txt "sibling"; }
+mutant "a sibling of the overlay" "the shallow check" cone/mobile-other.txt "outside cone/mobile/" cone/mobile/shallow-check.sh m32_sibling
+m32_in() { git mv "$L/main.dart" cone/mobile/moved.dart; }
+mutant "an upstream file moved into the overlay" "the shallow check" "$L/main.dart" "outside cone/mobile/" cone/mobile/shallow-check.sh m32_in
+m32_out() { git mv cone/mobile/rebrand.sh cone/other.sh; }
+mutant "an overlay file moved to a sibling" "the shallow check" cone/other.sh "outside cone/mobile/" cone/mobile/shallow-check.sh m32_out
 m33() { echo "UPSTREAM pin" > cone/mobile/UPSTREAM; }
 mutant "a pin that is not a mobile tag" "the shallow check" cone/mobile/UPSTREAM "not an upstream mobile tag" cone/mobile/shallow-check.sh m33
 
@@ -186,6 +218,24 @@ m35() { perl -pi -e 's|^BUZZ_RELAY_URL=https://|BUZZ_RELAY_URL=http://|' cone/mo
 mutant "a plain-http relay in build.env" "the build.env reader" "cone/mobile/build.env:" "BUZZ_RELAY_URL is not an https URL" cone/mobile/build-env.sh m35
 
 # guards on an uncommitted state (judged without a commit)
+# A failed status read is a failed guard, even when it printed no paths.
+d="$(copy)"
+append "$d/$L/app.dart" "// keep this edit"
+mkdir -p "$d/.git/probe"
+cat > "$d/.git/probe/git" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == status ]]; then exit 42; fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$d/.git/probe/git"
+status=0
+out="$(cd "$d" && REAL_GIT="$(command -v git)" PATH="$d/.git/probe:$PATH" cone/mobile/rebrand.sh check 2>&1)" || status=$?
+if [[ "$status" != 0 ]] && grep -qF "cannot read mobile status" <<<"$out" && grep -qF 'keep this edit' "$d/$L/app.dart"; then
+  ok "mutant unreadable Git status — stopped before restoring local edits"
+else
+  no "mutant unreadable Git status" "$out"
+fi
+rm -rf "$d"
 d="$(copy)"; append "$d/$L/main.dart" "// uncommitted work"; status=0
 out="$(cd "$d" && cone/mobile/rebrand.sh check 2>&1)" || status=$?
 if [[ "$status" != 0 ]] && grep -qF "is not clean under mobile/" <<<"$out" && grep -qF "$L/main.dart" <<<"$out" && grep -q "uncommitted work" "$d/$L/main.dart"; then ok "mutant uncommitted work in mobile/ — killed by the dirty-tree guard, the work kept"; else no "mutant uncommitted work in mobile/" "$out"; fi
@@ -208,7 +258,7 @@ rm -rf "$d"
 control() {
   local name="$1" cmd="$2" plant="$3" d out
   d="$(copy)"
-  if ! ( cd "$d" && "$plant" && commit "$name" ) >/dev/null 2>&1; then no "control $name: the plant changed nothing (fix the plant)"; rm -rf "$d"; return; fi
+  if ! out="$(prepare_case "$d" "$plant" "$name" 2>&1)"; then no "control $name: fixture setup" "$(tail -1 <<<"$out")"; rm -rf "$d"; return; fi
   if out="$(cd "$d" && $cmd 2>&1)"; then ok "control $name — accepted"; else no "control $name: rejected" "$out"; fi
   rm -rf "$d"
 }

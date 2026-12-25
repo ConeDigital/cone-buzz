@@ -7,8 +7,8 @@ read. The plan and its record are in `cone-buzz-infra`,
 `slices/43-cone-mobile.md` (ADR-274, amended by ADR-428). iOS only for now;
 Android is deferred (below).
 
-**The rule: the fork stays shallow.** Everything Cone adds is under `cone/`
-(plus, later, `.github/workflows/cone-mobile.yml`). No upstream file is ever
+**The fork stays shallow.** The only allowed paths are `cone/mobile/`
+and `.github/workflows/cone-mobile.yml`. No upstream file is ever
 changed in a commit: a build rebrands its working copy, builds, puts every
 file back, and proves `mobile/` clean. `cone/mobile/shallow-check.sh`
 refuses any other path.
@@ -45,7 +45,7 @@ just -f cone/mobile/cone-mobile.just cone-mobile-restore       # … and put bac
 |--------|-------|
 | `cone-mobile-build-sim` | unsigned; unsets every `BUZZ_*` in the environment (upstream's Xcode phase turns an exported `BUZZ_PUSH_GATEWAY_URL` into a define) |
 | `cone-mobile-dev` | `flutter build ios --config-only` (defines, pods), then `xcodebuild … -allowProvisioningUpdates` (never `-allowProvisioningDeviceRegistration`, which `flutter build ios` adds) and `xcrun devicectl device install app`. Needs Xcode signed in with the Cone developer account, the App IDs `digital.cone.mobile` and `.NotificationService` with their capabilities, and the iPhone already registered. A `debug` build runs only while Xcode or `flutter attach` is attached (every Flutter debug build on iOS); `profile`/`release` open from the home screen |
-| both | `trap` runs `rebrand.sh finish` on every exit, Ctrl-C included: restore, put back `mobile/ios/Podfile.lock`'s `COCOAPODS:` line (upstream writes it with CocoaPods 1.17.0, Homebrew's 1.16.2 restamps it; any other lock change fails, named), prove `mobile/` clean |
+| both | The build stops if it cannot read the relay definition. A refused apply leaves local work alone. Once apply succeeds, `rebrand.sh finish` runs on exit, including Ctrl-C. It restores the overlay, reverts a CocoaPods version stamp in `mobile/ios/Podfile.lock`, rejects other lockfile changes and checks that `mobile/` is clean. |
 
 Never run upstream's `just mobile-dev` for Cone: it writes
 `WorktreeOverrides.xcconfig` (a Block dev bundle id); Cone's

@@ -47,13 +47,18 @@ cone-mobile-build-sim:
     # The one define is cone/mobile/build.env's; nothing else reaches the build.
     # (Upstream's Xcode phase turns an exported BUZZ_PUSH_GATEWAY_URL into a
     # define: scripts/require-push-gateway-origin.sh.)
-    defines=(); while IFS= read -r d; do defines+=("$d"); done < <(cone/mobile/build-env.sh)
+    define="$(cone/mobile/build-env.sh)" || exit 1
+    [[ "$define" == --dart-define=BUZZ_RELAY_URL=https://?* && "$define" != *$'\n'* ]] || {
+      echo "mobile build: expected one validated relay definition" >&2
+      exit 1
+    }
     for v in $(compgen -e | grep '^BUZZ_' || true); do unset "$v"; done
     unset GIT_DIR GIT_WORK_TREE
     trap 'exit 130' INT TERM
+    # A refused apply owns no files. The child rolls back a partial apply.
+    cone/mobile/rebrand.sh apply || exit 1
     trap 'cone/mobile/rebrand.sh finish' EXIT
-    cone/mobile/rebrand.sh apply
-    (cd mobile && flutter pub get && flutter build ios --simulator --debug "${defines[@]}")
+    (cd mobile && flutter pub get && flutter build ios --simulator --debug "$define")
     app="$(ls -d mobile/build/ios/iphonesimulator/*.app)"
     for k in CFBundleDisplayName CFBundleName CFBundleIdentifier; do
       printf '%s = %s\n' "$k" "$(/usr/libexec/PlistBuddy -c "Print :$k" "$app/Info.plist")"
@@ -74,7 +79,11 @@ cone-mobile-dev mode="debug" device="":
       *) echo "cone-mobile-dev: mode is debug, profile or release, not '$MODE'" >&2; exit 2 ;; esac
     . bin/activate-hermit >/dev/null
     cone/mobile/shallow-check.sh
-    defines=(); while IFS= read -r d; do defines+=("$d"); done < <(cone/mobile/build-env.sh)
+    define="$(cone/mobile/build-env.sh)" || exit 1
+    [[ "$define" == --dart-define=BUZZ_RELAY_URL=https://?* && "$define" != *$'\n'* ]] || {
+      echo "mobile build: expected one validated relay definition" >&2
+      exit 1
+    }
     for v in $(compgen -e | grep '^BUZZ_' || true); do unset "$v"; done
     unset GIT_DIR GIT_WORK_TREE
     if [[ -z "$DEVICE" ]]; then
@@ -87,14 +96,15 @@ cone-mobile-dev mode="debug" device="":
       [[ -n "$DEVICE" ]] || { echo "cone-mobile-dev: no iPhone connected (flutter devices); unlock it, trust this Mac, turn on Developer Mode" >&2; exit 1; }
     fi
     trap 'exit 130' INT TERM
+    # A refused apply owns no files. The child rolls back a partial apply.
+    cone/mobile/rebrand.sh apply || exit 1
     trap 'cone/mobile/rebrand.sh finish' EXIT
-    cone/mobile/rebrand.sh apply
     team="$(sed -nE 's/^BUZZ_DEVELOPMENT_TEAM *= *([A-Z0-9]+).*/\1/p' cone/mobile/AppOverrides.xcconfig)"
     echo "cone-mobile-dev: $CONFIG for device $DEVICE, automatic signing, team $team"
     # Flutter writes Generated.xcconfig (the defines, the build mode) and runs
     # pod install; xcodebuild then signs with -allowProvisioningUpdates only —
     # `flutter build ios` would add -allowProvisioningDeviceRegistration.
-    (cd mobile && flutter pub get && flutter build ios --config-only "--$MODE" "${defines[@]}")
+    (cd mobile && flutter pub get && flutter build ios --config-only "--$MODE" "$define")
     derived="mobile/build/cone-dev"
     xcodebuild -workspace mobile/ios/Runner.xcworkspace -scheme Runner -configuration "$CONFIG" \
       -destination "id=$DEVICE" -derivedDataPath "$derived" -allowProvisioningUpdates build
